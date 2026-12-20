@@ -1,6 +1,10 @@
-# Opslet Docker Integration Test Suite
+<p align="center">
+  <img src="https://raw.githubusercontent.com/opslet/.github/main/assets/opslet-icon.svg" alt="opslet" width="72" height="72" />
+</p>
 
-English | [简体中文](README.zh-CN.md)
+<h1 align="center">Opslet Docker Integration Test Suite</h1>
+
+<p align="center">English | <a href="README.zh-CN.md">简体中文</a></p>
 
 This directory provides a Docker integration test suite based on **host-side `pytest` + zero-build binary mounts**, covering real TLS/mTLS, end-to-end `opsctl` CLI workflows, Nginx reverse proxying and `internal: true` isolated network traversal, a real Mosquitto broker (including multi-controller concurrency, WebSocket port, Web Console `NodeConnection` driver, and `AUTH_RESET` recovery), and the multi-profile build trimming matrix (excluding `mipsle`).
 

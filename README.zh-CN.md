@@ -1,6 +1,10 @@
-# Opslet Docker 集成测试套件
+<p align="center">
+  <img src="https://raw.githubusercontent.com/opslet/.github/main/assets/opslet-icon.svg" alt="opslet" width="72" height="72" />
+</p>
 
-[English](README.md) | 简体中文
+<h1 align="center">Opslet Docker 集成测试套件</h1>
+
+<p align="center"><a href="README.md">English</a> | 简体中文</p>
 
 本目录提供基于 **宿主机 `pytest` + 零构建二进制挂载** 的 Docker 集成测试，覆盖真实 TLS/mTLS、`opsctl` CLI 全链路、Nginx 反代与 `internal: true` 隔离内网穿透、真实 Mosquitto Broker（含多控制端并发、WebSocket 端口、Web 控制台 `NodeConnection` 驱动与 `AUTH_RESET` 自愈）以及多 Profile 编译裁剪矩阵（不包含 `mipsle`）。
 
