@@ -1,0 +1,258 @@
+# WARNING: Local integration test configuration ONLY — DO NOT use as a production template.
+# This compose file intentionally exposes plaintext ports (8380/8080/1883/9001), passes secrets
+# via CLI arguments (--token / --mqtt-pass), and runs Mosquitto without an acl_file.
+# Production deployments MUST enable TLS/mTLS, pass secrets via environment variables or
+# 0600 config files, and enforce per-node_id topic isolation with a Mosquitto acl_file.
+
+networks:
+  edge_net: {}
+  agent_internal:
+    internal: true
+
+services:
+  agent-direct:
+    image: ${OPSLET_AGENT_IMAGE:-ubuntu:24.04}
+    user: "${HOST_UID:-0}:${HOST_GID:-0}"
+    profiles: ["direct"]
+    networks:
+      - edge_net
+    ports:
+      - "127.0.0.1:${DIRECT_PORT:-0}:8380"
+    volumes:
+      - "${OPSLET_FULL_BIN}:/usr/local/bin/opslet:ro"
+      - "${JAIL_DIR}:/workspace/jail"
+    command:
+      - /usr/local/bin/opslet
+      - --listen
+      - http://0.0.0.0:8380
+      - --token
+      - "${TEST_TOKEN}"
+      - --id
+      - agent-direct
+      - --root-dir
+      - /workspace/jail
+
+  agent-tls:
+    image: ${OPSLET_AGENT_IMAGE:-ubuntu:24.04}
+    user: "${HOST_UID:-0}:${HOST_GID:-0}"
+    profiles: ["tls"]
+    networks:
+      - edge_net
+    ports:
+      - "127.0.0.1:${TLS_PORT:-0}:8443"
+    volumes:
+      - "${OPSLET_FULL_BIN}:/usr/local/bin/opslet:ro"
+      - "${CERTS_DIR}:/certs:ro"
+      - "${JAIL_DIR}:/workspace/jail"
+    command:
+      - /usr/local/bin/opslet
+      - --listen
+      - https://0.0.0.0:8443
+      - --token
+      - "${TEST_TOKEN}"
+      - --id
+      - agent-tls
+      - --root-dir
+      - /workspace/jail
+      - --tls-server-ca
+      - /certs/ca.crt
+      - --tls-server-cert
+      - /certs/server.crt
+      - --tls-server-key
+      - /certs/server.key
+
+  agent-backend:
+    image: ${OPSLET_AGENT_IMAGE:-ubuntu:24.04}
+    user: "${HOST_UID:-0}:${HOST_GID:-0}"
+    profiles: ["nginx"]
+    networks:
+      - edge_net
+    volumes:
+      - "${OPSLET_FULL_BIN}:/usr/local/bin/opslet:ro"
+      - "${JAIL_DIR}:/workspace/jail"
+    command:
+      - /usr/local/bin/opslet
+      - --listen
+      - http://0.0.0.0:8380
+      - --token
+      - "${TEST_TOKEN}"
+      - --id
+      - agent-backend
+      - --root-dir
+      - /workspace/jail
+
+  nginx:
+    image: nginx:alpine
+    profiles: ["nginx"]
+    networks:
+      - edge_net
+      - agent_internal
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:${NGINX_HTTPS_PORT:-0}:8443"
+      - "127.0.0.1:${NGINX_HTTP_PORT:-0}:8080"
+    volumes:
+      - "${NGINX_CONF}:/etc/nginx/nginx.conf:ro"
+      - "${CERTS_DIR}:/certs:ro"
+
+  agent-rev-http:
+    image: ${OPSLET_AGENT_IMAGE:-ubuntu:24.04}
+    user: "${HOST_UID:-0}:${HOST_GID:-0}"
+    profiles: ["nginx-rev"]
+    networks:
+      - agent_internal
+    volumes:
+      - "${OPSLET_FULL_BIN}:/usr/local/bin/opslet:ro"
+      - "${CERTS_DIR}:/certs:ro"
+      - "${JAIL_DIR}:/workspace/jail"
+    command:
+      - /usr/local/bin/opslet
+      - --console
+      - "${REV_HTTP_URL:-https://nginx:8444}"
+      - --poll-sec
+      - "2"
+      - --token
+      - "${TEST_TOKEN}"
+      - --id
+      - agent-rev-http
+      - --root-dir
+      - /workspace/jail
+      - --tls-client-ca
+      - /certs/ca.crt
+      - --tls-client-cert
+      - /certs/client.crt
+      - --tls-client-key
+      - /certs/client.key
+
+  agent-rev-ws:
+    image: ${OPSLET_AGENT_IMAGE:-ubuntu:24.04}
+    user: "${HOST_UID:-0}:${HOST_GID:-0}"
+    profiles: ["nginx-rev"]
+    networks:
+      - agent_internal
+    volumes:
+      - "${OPSLET_FULL_BIN}:/usr/local/bin/opslet:ro"
+      - "${CERTS_DIR}:/certs:ro"
+      - "${JAIL_DIR}:/workspace/jail"
+    command:
+      - /usr/local/bin/opslet
+      - --console
+      - "${REV_WS_URL:-wss://nginx:8444/v1/agent/ws}"
+      - --token
+      - "${TEST_TOKEN}"
+      - --id
+      - agent-rev-ws
+      - --root-dir
+      - /workspace/jail
+      - --tls-client-ca
+      - /certs/ca.crt
+      - --tls-client-cert
+      - /certs/client.crt
+      - --tls-client-key
+      - /certs/client.key
+
+  mosquitto:
+    image: eclipse-mosquitto:2
+    profiles: ["mqtt"]
+    networks:
+      - edge_net
+    ports:
+      - "127.0.0.1:${MQTT_PORT:-0}:1883"
+      - "127.0.0.1:${MQTTS_PORT:-0}:8883"
+      - "127.0.0.1:${MQTT_WS_PORT:-0}:9001"
+    volumes:
+      - "${MOSQUITTO_CONF}:/mosquitto/config/mosquitto.conf:ro"
+      - "${MOSQUITTO_PASSWD}:/mosquitto/config/passwd:ro"
+      - "${CERTS_DIR}:/mosquitto/certs:ro"
+
+  agent-mqtt:
+    image: ${OPSLET_AGENT_IMAGE:-ubuntu:24.04}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    user: "${HOST_UID:-0}:${HOST_GID:-0}"
+    profiles: ["mqtt-agents"]
+    networks:
+      - edge_net
+    volumes:
+      - "${OPSLET_FULL_BIN}:/usr/local/bin/opslet:ro"
+      - "${JAIL_DIR}:/workspace/jail"
+    command:
+      - /usr/local/bin/opslet
+      - --mqtt
+      - mqtt://mosquitto:1883
+      - --mqtt-user
+      - "${MQTT_USER}"
+      - --mqtt-pass
+      - "${MQTT_PASS}"
+      - --mqtt-prefix
+      - opslet
+      - --token
+      - "${TEST_TOKEN}"
+      - --id
+      - agent-mqtt
+      - --root-dir
+      - /workspace/jail
+
+  agent-mqtt-tls:
+    image: ${OPSLET_AGENT_IMAGE:-ubuntu:24.04}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    user: "${HOST_UID:-0}:${HOST_GID:-0}"
+    profiles: ["mqtt-agents"]
+    networks:
+      - edge_net
+    volumes:
+      - "${OPSLET_FULL_BIN}:/usr/local/bin/opslet:ro"
+      - "${CERTS_DIR}:/certs:ro"
+      - "${JAIL_DIR}:/workspace/jail"
+    command:
+      - /usr/local/bin/opslet
+      - --mqtt
+      - mqtts://mosquitto:8883
+      - --mqtt-user
+      - "${MQTT_USER}"
+      - --mqtt-pass
+      - "${MQTT_PASS}"
+      - --mqtt-prefix
+      - opslet
+      - --token
+      - "${TEST_TOKEN}"
+      - --id
+      - agent-mqtt-tls
+      - --root-dir
+      - /workspace/jail
+      - --tls-client-ca
+      - /certs/ca.crt
+      - --tls-client-cert
+      - /certs/client.crt
+      - --tls-client-key
+      - /certs/client.key
+
+  agent-mqtt-prefix:
+    image: ${OPSLET_AGENT_IMAGE:-ubuntu:24.04}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    user: "${HOST_UID:-0}:${HOST_GID:-0}"
+    profiles: ["mqtt-agents"]
+    networks:
+      - edge_net
+    volumes:
+      - "${OPSLET_FULL_BIN}:/usr/local/bin/opslet:ro"
+      - "${JAIL_DIR}:/workspace/jail"
+    command:
+      - /usr/local/bin/opslet
+      - --mqtt
+      - mqtt://mosquitto:1883
+      - --mqtt-user
+      - "${MQTT_USER}"
+      - --mqtt-pass
+      - "${MQTT_PASS}"
+      - --mqtt-prefix
+      - custom-ns
+      - --token
+      - "${TEST_TOKEN}"
+      - --id
+      - agent-mqtt-prefix
+      - --root-dir
+      - /workspace/jail
