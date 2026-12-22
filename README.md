@@ -6,7 +6,7 @@
 
 <p align="center">English | <a href="README.zh-CN.md">简体中文</a></p>
 
-This directory provides a Docker integration test suite based on **host-side `pytest` + zero-build binary mounts**, covering real TLS/mTLS, end-to-end `opsctl` CLI workflows, Nginx reverse proxying and `internal: true` isolated network traversal, a real Mosquitto broker (including multi-controller concurrency, WebSocket port, Web Console `NodeConnection` driver, and `AUTH_RESET` recovery), and the multi-profile build trimming matrix (excluding `mipsle`).
+This directory provides a Docker integration test suite based on **host-side `pytest` + zero-build binary mounts**, covering real TLS/mTLS, end-to-end `opsctl` CLI workflows, Nginx reverse proxying and `internal: true` isolated network traversal, a real Mosquitto broker (including multi-controller concurrency, WebSocket port, Web Console `NodeConnection` driver, and `AUTH_RESET` recovery), and the multi-profile build trimming matrix (host Linux profiles).
 
 ## 1. Prerequisites
 
@@ -50,13 +50,13 @@ for p in direct edge-http edge-ws iot-mqtt; do
 done
 ```
 
-To build static musl binaries (requires static Mbed TLS or OpenSSL `.a` archives in the target sysroot), set `TARGET=amd64` and point the environment variables to the corresponding output paths (such as `build/amd64-full-mbedtls/...`):
+To build static musl binaries (requires static Mbed TLS or OpenSSL `.a` archives in the target sysroot), set `TARGET=linux-amd64` and point the environment variables to the corresponding output paths (such as `build/linux-amd64-full-mbedtls/...`):
 
 ```bash
 cd ../opslet
-make build TARGET=amd64 PROFILE=full TLS_BACKEND=MBEDTLS MTLS=ON
+make build TARGET=linux-amd64 PROFILE=full TLS_BACKEND=MBEDTLS MTLS=ON
 for p in direct edge-http edge-ws iot-mqtt; do
-  make build TARGET=amd64 PROFILE="$p"
+  make build TARGET=linux-amd64 PROFILE="$p"
 done
 ```
 

@@ -6,7 +6,7 @@
 
 <p align="center"><a href="README.md">English</a> | 简体中文</p>
 
-本目录提供基于 **宿主机 `pytest` + 零构建二进制挂载** 的 Docker 集成测试，覆盖真实 TLS/mTLS、`opsctl` CLI 全链路、Nginx 反代与 `internal: true` 隔离内网穿透、真实 Mosquitto Broker（含多控制端并发、WebSocket 端口、Web 控制台 `NodeConnection` 驱动与 `AUTH_RESET` 自愈）以及多 Profile 编译裁剪矩阵（不包含 `mipsle`）。
+本目录提供基于 **宿主机 `pytest` + 零构建二进制挂载** 的 Docker 集成测试，覆盖真实 TLS/mTLS、`opsctl` CLI 全链路、Nginx 反代与 `internal: true` 隔离内网穿透、真实 Mosquitto Broker（含多控制端并发、WebSocket 端口、Web 控制台 `NodeConnection` 驱动与 `AUTH_RESET` 自愈）以及多 Profile 编译裁剪矩阵（宿主机 Linux 产物）。
 
 ## 1. 前置条件
 
@@ -50,13 +50,13 @@ for p in direct edge-http edge-ws iot-mqtt; do
 done
 ```
 
-如需构建静态 musl 产物（须在目标 sysroot 中提供 Mbed TLS 或 OpenSSL 静态归档 `.a`），可指定 `TARGET=amd64` 并通过环境变量指向对应输出目录（如 `build/amd64-full-mbedtls/...`）：
+如需构建静态 musl 产物（须在目标 sysroot 中提供 Mbed TLS 或 OpenSSL 静态归档 `.a`），可指定 `TARGET=linux-amd64` 并通过环境变量指向对应输出目录（如 `build/linux-amd64-full-mbedtls/...`）：
 
 ```bash
 cd ../opslet
-make build TARGET=amd64 PROFILE=full TLS_BACKEND=MBEDTLS MTLS=ON
+make build TARGET=linux-amd64 PROFILE=full TLS_BACKEND=MBEDTLS MTLS=ON
 for p in direct edge-http edge-ws iot-mqtt; do
-  make build TARGET=amd64 PROFILE="$p"
+  make build TARGET=linux-amd64 PROFILE="$p"
 done
 ```
 
