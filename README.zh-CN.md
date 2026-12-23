@@ -16,7 +16,7 @@
    - `nginx:alpine`（正向/反向代理网关）
    - `eclipse-mosquitto:2`（MQTT Broker，暴露 `1883` TCP、`8883` mTLS、`9001` WebSocket 监听）
 3. **宿主机工具**：`openssl` CLI（用于测试期生成临时 CA 与服务端/客户端证书）与 `Node.js >= 22.18`（用于 `test_mqtt_mosquitto.py` 直接加载并驱动 `../web-console/src/client/nodeConnection.ts` 进行 MQTT-over-WS 验证）。
-4. **宿主机 Python 环境**：在 `docker-integration/` 下创建独立虚拟环境并安装 `requirements.txt`（包含 `pytest`、`pytest-asyncio`、`uvicorn` 及 `opslet-sdk[mqtt]`）：
+4. **宿主机 Python 环境**：在 `docker-integration/` 下创建独立虚拟环境并安装 `requirements.txt`（包含 `pytest`、`pytest-asyncio`、`uvicorn` 及 `opslet-sdk[mqtt,crypto]`）：
 
 ```bash
 cd docker-integration
@@ -24,7 +24,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
 # 若本地已有相邻的 sdk-python 源码目录，也可覆盖为本地可编辑安装：
-# .venv/bin/pip install -e "../sdk-python[mqtt]"
+# .venv/bin/pip install -e "../sdk-python[mqtt,crypto]"
 ```
 
 ## 2. 必需的预编译二进制产物（缺失即失败）
@@ -75,6 +75,7 @@ done
 .venv/bin/pytest -v tests/test_config_and_env.py   # 双端配置文件、四级优先级、--node-id 与严格校验
 .venv/bin/pytest -v tests/test_nginx_proxy.py
 .venv/bin/pytest -v tests/test_mqtt_mosquitto.py   # Broker 鉴权/前缀/mTLS/WebSocket、多控制端并发与 opsctl、伪造包与槽位耗尽、续传与配额
+.venv/bin/pytest -v tests/test_payload_encryption.py # 全协议可选端到端载荷加密（直连/反向/MQTT）、加密 status/LWT 与防降级验证
 .venv/bin/pytest -v tests/test_profiles_matrix.py
 ```
 

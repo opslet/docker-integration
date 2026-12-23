@@ -16,7 +16,7 @@ This directory provides a Docker integration test suite based on **host-side `py
    - `nginx:alpine` (forward/reverse proxy gateway)
    - `eclipse-mosquitto:2` (MQTT broker exposing `1883` TCP, `8883` mTLS, and `9001` WebSocket)
 3. **Host tools**: `openssl` CLI (for generating temporary CA and server/client certificates during tests) and `Node.js >= 22.18` (used by `test_mqtt_mosquitto.py` to directly load and drive `../web-console/src/client/nodeConnection.ts` for MQTT-over-WS verification).
-4. **Host Python environment**: Create a standalone virtual environment under `docker-integration/` and install `requirements.txt` (includes `pytest`, `pytest-asyncio`, `uvicorn`, and `opslet-sdk[mqtt]`):
+4. **Host Python environment**: Create a standalone virtual environment under `docker-integration/` and install `requirements.txt` (includes `pytest`, `pytest-asyncio`, `uvicorn`, and `opslet-sdk[mqtt,crypto]`):
 
 ```bash
 cd docker-integration
@@ -24,7 +24,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
 # If a sibling sdk-python source directory exists locally, you can override with an editable install:
-# .venv/bin/pip install -e "../sdk-python[mqtt]"
+# .venv/bin/pip install -e "../sdk-python[mqtt,crypto]"
 ```
 
 ## 2. Required Prebuilt Binaries (Fail if Missing)
@@ -75,6 +75,7 @@ Run individual test modules:
 .venv/bin/pytest -v tests/test_config_and_env.py   # Config files on both sides, 4-level precedence, --node-id, and strict validation
 .venv/bin/pytest -v tests/test_nginx_proxy.py
 .venv/bin/pytest -v tests/test_mqtt_mosquitto.py   # Broker auth/prefix/mTLS/WebSocket, multi-controller concurrency & opsctl, forged packets & slot exhaustion, resume & quota
+.venv/bin/pytest -v tests/test_payload_encryption.py # Optional end-to-end payload encryption across HTTP/WS/Reverse/MQTT, encrypted status/LWT & anti-downgrade
 .venv/bin/pytest -v tests/test_profiles_matrix.py
 ```
 

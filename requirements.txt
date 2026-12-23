@@ -1,5 +1,5 @@
 pytest>=8.0.0
 pytest-asyncio>=0.24.0
 uvicorn[standard]>=0.30.0
-# Install opslet-sdk[mqtt] from GitHub, PyPI, or a local checkout (e.g. pip install -e "../sdk-python[mqtt]")
-opslet-sdk[mqtt] @ git+https://github.com/opslet/sdk-python.git
+# Install opslet-sdk[mqtt,crypto] from GitHub, PyPI, or a local checkout (e.g. pip install -e "../sdk-python[mqtt,crypto]")
+opslet-sdk[mqtt,crypto] @ git+https://github.com/opslet/sdk-python.git
