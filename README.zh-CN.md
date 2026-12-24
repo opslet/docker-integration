@@ -77,6 +77,7 @@ done
 .venv/bin/pytest -v tests/test_mqtt_mosquitto.py   # Broker 鉴权/前缀/mTLS/WebSocket、多控制端并发与 opsctl、伪造包与槽位耗尽、续传与配额
 .venv/bin/pytest -v tests/test_payload_encryption.py # 全协议可选端到端载荷加密（直连/反向/MQTT）、加密 status/LWT 与防降级验证
 .venv/bin/pytest -v tests/test_profiles_matrix.py
+.venv/bin/pytest -v tests/test_config_reload.py      # --check-config、进程内 sys.reload / sys.reload.confirm、超时自动回滚、防重放保留与 SIGHUP
 ```
 
 ## 4. 目录结构说明

@@ -77,6 +77,7 @@ Run individual test modules:
 .venv/bin/pytest -v tests/test_mqtt_mosquitto.py   # Broker auth/prefix/mTLS/WebSocket, multi-controller concurrency & opsctl, forged packets & slot exhaustion, resume & quota
 .venv/bin/pytest -v tests/test_payload_encryption.py # Optional end-to-end payload encryption across HTTP/WS/Reverse/MQTT, encrypted status/LWT & anti-downgrade
 .venv/bin/pytest -v tests/test_profiles_matrix.py
+.venv/bin/pytest -v tests/test_config_reload.py      # --check-config, in-process sys.reload / sys.reload.confirm, timeout auto-rollback, replay preservation & SIGHUP
 ```
 
 ## 4. Directory Layout
