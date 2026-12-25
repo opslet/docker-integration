@@ -78,6 +78,7 @@ done
 .venv/bin/pytest -v tests/test_payload_encryption.py # 全协议可选端到端载荷加密（直连/反向/MQTT）、加密 status/LWT 与防降级验证
 .venv/bin/pytest -v tests/test_profiles_matrix.py
 .venv/bin/pytest -v tests/test_config_reload.py      # --check-config、进程内 sys.reload / sys.reload.confirm、超时自动回滚、防重放保留与 SIGHUP
+.venv/bin/pytest -v tests/test_process_restart.py    # 全五类传输 sys.restart、原地替换与软链切换、预检拦截、互斥守卫与外部停机优先
 ```
 
 ## 4. 目录结构说明
