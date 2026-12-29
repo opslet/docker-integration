@@ -365,7 +365,7 @@ async def test_direct_http_ws_encrypted_e2e_and_anti_downgrade(
             assert b"agent-direct-enc" not in resp.content
             assert b"sys.info" not in resp.content
             resp_nonce = resp.headers.get("X-Opslet-Nonce", "")
-            ok, _, _ = verify_http_resp(
+            ok, _, _, verified_nonce = verify_http_resp(
                 TEST_TOKEN, 200, "POST", "/v1/rpc", "", "", req_nonce,
                 resp.headers.get("X-Opslet-Sig"),
                 resp.headers.get("X-Opslet-Ts"),
@@ -374,7 +374,7 @@ async def test_direct_http_ws_encrypted_e2e_and_anti_downgrade(
                 expected_encrypt=True,
                 actual_body_sha256_hex=sha256_hex(resp.content),
             )
-            assert ok and resp_nonce
+            assert ok and verified_nonce == resp_nonce
             dk, dn = derive_http_resp_key(TEST_TOKEN, "", req_nonce, resp_nonce)
             dec_resp = json.loads(chacha20_xor(dk, dn, resp.content, 0).decode("utf-8"))
             assert dec_resp["data"]["node_id"] == "agent-direct-enc"
