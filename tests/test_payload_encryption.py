@@ -66,56 +66,6 @@ from conftest import (
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _spawn_agent(
-    harness: ComposeHarness,
-    spawned: list[str],
-    alias: str,
-    bin_path: Path,
-    args: list[str],
-    *,
-    network: str | None = None,
-    env: dict[str, str] | None = None,
-    extra_volumes: list[str] | None = None,
-    expose_port: int | None = None,
-) -> tuple[str, str, int]:
-    """Start an ephemeral opslet container on the requested Compose network."""
-    cname = f"{harness.project}-{alias}-{uuid.uuid4().hex[:6]}"
-    net_name = network or harness.edge_network_name
-    cmd = [
-        "docker", "run", "-d", "--name", cname,
-        "--user", f"{os.getuid()}:{os.getgid()}",
-        "--network", net_name,
-        "--network-alias", alias,
-        "-v", f"{bin_path}:/usr/local/bin/opslet:ro",
-        "-v", f"{harness.jail_dir}:/workspace/jail",
-    ]
-    for vol in extra_volumes or []:
-        cmd.extend(["-v", vol])
-    for k, v in (env or {}).items():
-        cmd.extend(["-e", f"{k}={v}"])
-    if expose_port is not None and not harness.self_cid:
-        cmd.extend(["-p", f"127.0.0.1::{expose_port}"])
-    cmd.extend([harness.agent_image, "/usr/local/bin/opslet", *args])
-    subprocess.run(cmd, check=True, capture_output=True, text=True)
-    spawned.append(cname)
-    if expose_port is None:
-        return cname, alias, 0
-    if harness.self_cid:
-        harness.ensure_self_connected()
-        return cname, alias, expose_port
-    port_out = subprocess.check_output(
-        ["docker", "port", cname, str(expose_port)],
-        text=True,
-    ).strip().splitlines()[-1]
-    _, mapped = port_out.rsplit(":", 1)
-    return cname, "127.0.0.1", int(mapped)
-
-
-def _cleanup_containers(spawned: list[str]) -> None:
-    for cname in spawned:
-        subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
-
-
 _WEB_CONSOLE_ENC_DRIVER = r"""
 import { pathToFileURL } from "node:url";
 import fs from "node:fs/promises";
@@ -259,11 +209,8 @@ async def test_direct_http_ws_encrypted_e2e_and_anti_downgrade(
     await wait_tcp(plain_host, plain_port)
     plain_url = f"http://{plain_host}:{plain_port}"
 
-    spawned: list[str] = []
     try:
-        _, enc_host, enc_port = _spawn_agent(
-            compose_harness,
-            spawned,
+        _, enc_host, enc_port = compose_harness.spawn_agent(
             "agent-direct-enc",
             binaries.full,
             [
@@ -430,7 +377,7 @@ async def test_direct_http_ws_encrypted_e2e_and_anti_downgrade(
             assert wc_rej["rejected"] is True
             assert wc_rej["code"] == int(ErrorCode.UNAUTHORIZED)
     finally:
-        _cleanup_containers(spawned)
+        compose_harness.cleanup_spawned()
 
 
 async def test_reverse_http_ws_encrypted_through_nginx_and_mixed_nodes(
@@ -450,7 +397,6 @@ async def test_reverse_http_ws_encrypted_through_nginx_and_mixed_nodes(
         long_poll_ms=3000,
     )
     app = create_asgi_app(hub)
-    spawned: list[str] = []
 
     async with UvicornServerRunner(app) as srv:
         hub_upstream = compose_harness.hub_upstream_for_nginx(srv.port)
@@ -466,9 +412,7 @@ async def test_reverse_http_ws_encrypted_through_nginx_and_mixed_nodes(
         cert_vol = f"{compose_harness.pki.ca_crt.parent}:/certs:ro"
         try:
             # Spawn encrypted reverse HTTP and reverse WS agents inside agent_internal
-            _spawn_agent(
-                compose_harness,
-                spawned,
+            compose_harness.spawn_agent(
                 "agent-rev-http-enc",
                 binaries.full,
                 [
@@ -485,9 +429,7 @@ async def test_reverse_http_ws_encrypted_through_nginx_and_mixed_nodes(
                 network=compose_harness.internal_network_name,
                 extra_volumes=[cert_vol],
             )
-            _spawn_agent(
-                compose_harness,
-                spawned,
+            compose_harness.spawn_agent(
                 "agent-rev-ws-enc",
                 binaries.full,
                 [
@@ -504,9 +446,7 @@ async def test_reverse_http_ws_encrypted_through_nginx_and_mixed_nodes(
                 extra_volumes=[cert_vol],
             )
             # Also spawn a mismatched plaintext agent claiming an *-enc node_id (must be rejected)
-            _spawn_agent(
-                compose_harness,
-                spawned,
+            compose_harness.spawn_agent(
                 "agent-rev-mismatch-enc",
                 binaries.full,
                 [
@@ -560,7 +500,7 @@ async def test_reverse_http_ws_encrypted_through_nginx_and_mixed_nodes(
             # Confirm mismatched reverse agent still never came online
             assert not any(n.node_id == "agent-rev-mismatch-enc" for n in hub.list_nodes())
         finally:
-            _cleanup_containers(spawned)
+            compose_harness.cleanup_spawned()
             await hub.close()
 
 
@@ -575,7 +515,6 @@ async def test_mqtt_mosquitto_encrypted_status_lwt_multictrl_and_downgrade(
     await wait_tcp(mq_host, mq_port)
     await wait_tcp(ws_host, ws_port)
 
-    spawned: list[str] = []
     sniffed_status: list[bytes] = []
     sniffed_ctrl: list[tuple[str, bytes]] = []
     loop = asyncio.get_running_loop()
@@ -625,9 +564,7 @@ async def test_mqtt_mosquitto_encrypted_status_lwt_multictrl_and_downgrade(
     )
 
     try:
-        enc_cname, _, _ = _spawn_agent(
-            compose_harness,
-            spawned,
+        enc_cname, _, _ = compose_harness.spawn_agent(
             "agent-mqtt-enc",
             binaries.full,
             [
@@ -776,9 +713,7 @@ async def test_mqtt_mosquitto_encrypted_status_lwt_multictrl_and_downgrade(
         assert offline_pkt[4:SEC_HDR_SIZE] != online_pkt[4:SEC_HDR_SIZE], "salt must be fresh"
 
         # 4) Abrupt SIGKILL triggers Mosquitto's encrypted LWT (online=false)
-        lwt_cname, _, _ = _spawn_agent(
-            compose_harness,
-            spawned,
+        lwt_cname, _, _ = compose_harness.spawn_agent(
             "agent-mqtt-lwt-enc",
             binaries.full,
             [
@@ -817,7 +752,7 @@ async def test_mqtt_mosquitto_encrypted_status_lwt_multictrl_and_downgrade(
             pass
         await bridge.stop()
         await hub.close()
-        _cleanup_containers(spawned)
+        compose_harness.cleanup_spawned()
 
 
 async def test_encrypt_config_file_env_and_cli_validation(
@@ -825,7 +760,6 @@ async def test_encrypt_config_file_env_and_cli_validation(
     binaries: BinarySet,
 ) -> None:
     """Verify encrypt=true config files, OPSLET_ENCRYPT env precedence, and strict CLI rejection."""
-    compose_harness.up(["direct"], services=["agent-direct"])
     cfg_dir = compose_harness.local_dir / "enc_cfg"
     cfg_dir.mkdir(parents=True, exist_ok=True)
 
@@ -841,11 +775,8 @@ async def test_encrypt_config_file_env_and_cli_validation(
         encoding="utf-8",
     )
 
-    spawned: list[str] = []
     try:
-        _, host, port = _spawn_agent(
-            compose_harness,
-            spawned,
+        _, host, port = compose_harness.spawn_agent(
             "agent-cfg-enc",
             binaries.full,
             ["-c", "/cfg/agent_enc.conf"],
@@ -913,4 +844,4 @@ async def test_encrypt_config_file_env_and_cli_validation(
                 f"expected exit 2 for opslet {bad_agent_cmd} env={bad_env}, got {res.returncode}: {res.stderr!r}"
             )
     finally:
-        _cleanup_containers(spawned)
+        compose_harness.cleanup_spawned()

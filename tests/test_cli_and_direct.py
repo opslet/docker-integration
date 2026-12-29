@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import json
 import os
 import subprocess
 import uuid
+from collections.abc import AsyncIterator
 from pathlib import Path
 from urllib.parse import quote
 
@@ -219,6 +221,75 @@ async def test_opsctl_full_commands_over_http_and_ws(
 
         wait_res = await task.wait()
         assert wait_res.reason == "killed"
+
+        # 6. Python DirectClient streaming callbacks, incremental write_stdin, BytesIO/AsyncIterator
+        #    file transfers, special UTF-8/URL path characters, and .tmp cleanup
+        cb_out: list[bytes] = []
+        cb_err: list[bytes] = []
+        cb_res = await client.exec(
+            "echo py_cb_out && echo py_cb_err >&2",
+            on_stdout=cb_out.append,
+            on_stderr=cb_err.append,
+        )
+        assert cb_res.exit_code == 0
+        assert b"py_cb_out" in b"".join(cb_out)
+        if proto == "ws":
+            assert b"py_cb_err" in b"".join(cb_err)
+        else:
+            assert b"py_cb_err" in b"".join(cb_out + cb_err)
+
+        stdin_task = await client.spawn("cat", stdin_eof=False)
+        await stdin_task.write_stdin(b"alpha-", eof=False)
+        await stdin_task.write_stdin(b"beta\n", eof=True)
+        streamed_chunks: list[str] = []
+        async for chunk in stdin_task.output():
+            streamed_chunks.append(chunk.text)
+        stdin_done = await stdin_task.wait()
+        assert stdin_done.exit_code == 0
+        assert "alpha-beta" in "".join(streamed_chunks)
+
+        stream_payload = os.urandom(180_000)
+        stream_sha = hashlib.sha256(stream_payload).hexdigest()
+
+        # BytesIO upload & download
+        bio_remote = f"/workspace/jail/py_bio_{proto}.bin"
+        put_bio = await client.put_file(io.BytesIO(stream_payload), bio_remote)
+        assert put_bio.size == len(stream_payload)
+        bio_out = io.BytesIO()
+        get_bio = await client.get_file(bio_remote, bio_out)
+        assert get_bio.size == len(stream_payload)
+        assert bio_out.getvalue() == stream_payload
+
+        # AsyncIterator (>64 KiB chunk) upload
+        async def _chunk_gen() -> AsyncIterator[bytes]:
+            for pos in range(0, len(stream_payload), 70_000):
+                await asyncio.sleep(0)
+                yield stream_payload[pos : pos + 70_000]
+
+        ai_remote = f"/workspace/jail/py_asynciter_{proto}.bin"
+        put_ai = await client.put_file(_chunk_gen(), ai_remote)
+        assert put_ai.size == len(stream_payload)
+        assert hash_file(compose_harness.jail_dir / f"py_asynciter_{proto}.bin") == (
+            len(stream_payload),
+            stream_sha,
+        )
+
+        # Special UTF-8 & URL-reserved characters in path
+        special_name = f"测试 文件+a&b%20_py_{proto}.bin"
+        special_data = f"special-py-{proto}-payload".encode("utf-8")
+        special_remote = f"/workspace/jail/{special_name}"
+        put_sp = await client.put_file(io.BytesIO(special_data), special_remote)
+        assert put_sp.size == len(special_data)
+        assert (compose_harness.jail_dir / special_name).read_bytes() == special_data
+        sp_out = io.BytesIO()
+        get_sp = await client.get_file(special_remote, sp_out)
+        assert get_sp.size == len(special_data)
+        assert sp_out.getvalue() == special_data
+
+    # Verify zero leftover .tmp files in agent jail and local scratch dir
+    for check_dir in (compose_harness.jail_dir, compose_harness.local_dir):
+        leftovers = [str(p.relative_to(check_dir)) for p in check_dir.rglob("*.tmp")]
+        assert leftovers == [], f"leftover .tmp files in {check_dir}: {leftovers}"
 
 
 @pytest.mark.parametrize("proto", ["http", "ws"])

@@ -7,7 +7,6 @@ import json
 import os
 import shutil
 import signal
-import socket
 import subprocess
 import time
 import uuid
@@ -29,99 +28,12 @@ from conftest import (
     MQTT_USER,
     TEST_TOKEN,
     UvicornServerRunner,
+    free_port,
     run_opsctl,
     run_opsctl_in_container,
+    wait_opsctl_info,
+    wait_tcp_sync,
 )
-
-
-def _wait_tcp_sync(host: str, port: int, timeout: float = 10.0) -> None:
-    deadline = time.monotonic() + timeout
-    last_err: Exception | None = None
-    while time.monotonic() < deadline:
-        try:
-            with socket.create_connection((host, port), timeout=1.0):
-                return
-        except OSError as exc:
-            last_err = exc
-            time.sleep(0.1)
-    raise AssertionError(f"TCP {host}:{port} not reachable in {timeout}s: {last_err}")
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
-
-
-def _spawn_agent(
-    harness: ComposeHarness,
-    spawned: list[str],
-    alias: str,
-    bin_path: Path,
-    args: list[str],
-    *,
-    env: dict[str, str] | None = None,
-    extra_volumes: list[str] | None = None,
-    expose_port: int | None = None,
-) -> tuple[str, str, int]:
-    cname = f"{harness.project}-{alias}-{uuid.uuid4().hex[:6]}"
-    cmd = [
-        "docker", "run", "-d", "--name", cname,
-        "--user", f"{os.getuid()}:{os.getgid()}",
-        "--network", harness.edge_network_name,
-        "--network-alias", alias,
-        "-v", f"{bin_path}:/usr/local/bin/opslet:ro",
-        "-v", f"{harness.jail_dir}:/workspace/jail",
-    ]
-    for vol in extra_volumes or []:
-        cmd.extend(["-v", vol])
-    for k, v in (env or {}).items():
-        cmd.extend(["-e", f"{k}={v}"])
-    if not harness.self_cid:
-        cmd.extend(["--add-host", "host.docker.internal:host-gateway"])
-    if expose_port is not None and not harness.self_cid:
-        cmd.extend(["-p", f"127.0.0.1::{expose_port}"])
-    cmd.extend([harness.agent_image, "/usr/local/bin/opslet", *args])
-    subprocess.run(cmd, check=True, capture_output=True, text=True)
-    spawned.append(cname)
-    if expose_port is None:
-        return cname, alias, 0
-    if harness.self_cid:
-        harness.ensure_self_connected()
-        return cname, alias, expose_port
-    port_out = subprocess.check_output(
-        ["docker", "port", cname, str(expose_port)],
-        text=True,
-    ).strip().splitlines()[-1]
-    _, mapped = port_out.rsplit(":", 1)
-    return cname, "127.0.0.1", int(mapped)
-
-
-def _cleanup_containers(spawned: list[str]) -> None:
-    for cname in spawned:
-        subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
-
-
-def _wait_opsctl_info(
-    opsctl_bin: Path,
-    base_args: list[str],
-    *,
-    timeout: float = 12.0,
-    predicate: Any = None,
-) -> dict[str, Any]:
-    deadline = time.monotonic() + timeout
-    last_err = ""
-    while time.monotonic() < deadline:
-        res = run_opsctl(opsctl_bin, [*base_args, "info", "--json"], timeout=8.0)
-        if res.returncode == 0:
-            data = json.loads(res.stdout.decode("utf-8"))
-            if predicate is None or predicate(data):
-                return data
-            last_err = f"predicate not matched: {data}"
-        else:
-            last_err = res.stderr.decode("utf-8", errors="replace").strip()
-        time.sleep(0.25)
-    raise AssertionError(f"opsctl info did not converge in {timeout}s: {last_err}")
 
 
 def test_direct_http_ws_restart_guards_conflict_and_pid_preservation(
@@ -132,7 +44,6 @@ def test_direct_http_ws_restart_guards_conflict_and_pid_preservation(
     enforces active task/uncommitted-upload BUSY guards & force=true,
     rejects during sys.reload PENDING_CONFIRM (4009), and rejects bad config (4000).
     """
-    compose_harness.up(["direct"])
     cfg_dir = compose_harness.run_dir / f"restart_cfg_{uuid.uuid4().hex[:6]}"
     cfg_dir.mkdir(mode=0o755, exist_ok=True)
     os.chmod(cfg_dir, 0o755)
@@ -150,22 +61,19 @@ def test_direct_http_ws_restart_guards_conflict_and_pid_preservation(
         os.chmod(cfg_file, 0o644)
 
     write_cfg()
-    spawned: list[str] = []
     try:
-        cname, host, port = _spawn_agent(
-            compose_harness,
-            spawned,
+        cname, host, port = compose_harness.spawn_agent(
             "agent-restart-dir",
             binaries.full,
             ["-c", "/cfg/opslet.conf"],
             extra_volumes=[f"{cfg_dir}:/cfg:ro"],
             expose_port=8380,
         )
-        _wait_tcp_sync(host, port, timeout=15.0)
+        wait_tcp_sync(host, port, timeout=15.0)
         base_url = f"http://{host}:{port}"
         base_args = ["-H", base_url, "-t", TEST_TOKEN]
 
-        info0 = _wait_opsctl_info(binaries.opsctl, base_args)
+        info0 = wait_opsctl_info(binaries.opsctl, base_args)
         assert info0["node_id"] == "restart-dir-01"
         assert info0["reload_count"] == 0
 
@@ -181,7 +89,7 @@ def test_direct_http_ws_restart_guards_conflict_and_pid_preservation(
         # 2. sys.reload PENDING_CONFIRM blocks sys.restart with 4009 CONFLICT
         res_rl = run_opsctl(binaries.opsctl, [*base_args, "reload", "--confirm-timeout", "30", "--json"])
         assert res_rl.returncode == 0, res_rl.stderr.decode()
-        _wait_opsctl_info(
+        wait_opsctl_info(
             binaries.opsctl,
             base_args,
             predicate=lambda d: d.get("reload_count") == 1 and d.get("reload_pending_confirm") is True,
@@ -254,7 +162,7 @@ def test_direct_http_ws_restart_guards_conflict_and_pid_preservation(
         asyncio.run(_check_busy_guards_and_force())
 
         # Container PID 1 must stay alive (execv in-place), reload_count resets to 0, node_id updates
-        info1 = _wait_opsctl_info(
+        info1 = wait_opsctl_info(
             binaries.opsctl,
             base_args,
             predicate=lambda d: d.get("node_id") == "restart-dir-02" and d.get("reload_count") == 0,
@@ -273,9 +181,9 @@ def test_direct_http_ws_restart_guards_conflict_and_pid_preservation(
         r_http_data = json.loads(res_http.stdout.decode("utf-8"))
         assert r_http_data["ok"] is True
         assert r_http_data["mode"] == "execv"
-        _wait_opsctl_info(binaries.opsctl, [*base_args, "--proto", "http"])
+        wait_opsctl_info(binaries.opsctl, [*base_args, "--proto", "http"])
     finally:
-        _cleanup_containers(spawned)
+        compose_harness.cleanup_spawned()
         shutil.rmtree(cfg_dir, ignore_errors=True)
 
 
@@ -296,7 +204,7 @@ def test_inplace_rename_symlink_switch_flag_value_and_sigterm_priority(
     shutil.copy2(binaries.full, bin_a)
     os.chmod(bin_a, 0o755)
 
-    port_a = _free_port()
+    port_a = free_port()
     proc_a = subprocess.Popen(
         [
             str(bin_a),
@@ -308,9 +216,9 @@ def test_inplace_rename_symlink_switch_flag_value_and_sigterm_priority(
         stderr=subprocess.DEVNULL,
     )
     try:
-        _wait_tcp_sync("127.0.0.1", port_a, timeout=10.0)
+        wait_tcp_sync("127.0.0.1", port_a, timeout=10.0)
         args_a = ["-H", f"http://127.0.0.1:{port_a}", "-t", "-V"]
-        info_a0 = _wait_opsctl_info(binaries.opsctl, args_a)
+        info_a0 = wait_opsctl_info(binaries.opsctl, args_a)
         assert info_a0["node_id"] == "inplace-v1"
 
         # First replace with a corrupted/non-executable file -> must fail preflight (4000) without dying
@@ -344,7 +252,7 @@ def test_inplace_rename_symlink_switch_flag_value_and_sigterm_priority(
         assert data_a["mode"] == "execv"
         assert data_a["executable"] == str(bin_a)
 
-        info_a1 = _wait_opsctl_info(
+        info_a1 = wait_opsctl_info(
             binaries.opsctl,
             args_a,
             predicate=lambda d: d.get("node_id") == "inplace-v2",
@@ -384,7 +292,7 @@ def test_inplace_rename_symlink_switch_flag_value_and_sigterm_priority(
     os.chmod(slow_bin, 0o755)
     cur_link.symlink_to(v1_bin)
 
-    port_b = _free_port()
+    port_b = free_port()
     proc_b = subprocess.Popen(
         [
             str(cur_link),
@@ -396,9 +304,9 @@ def test_inplace_rename_symlink_switch_flag_value_and_sigterm_priority(
         stderr=subprocess.DEVNULL,
     )
     try:
-        _wait_tcp_sync("127.0.0.1", port_b, timeout=10.0)
+        wait_tcp_sync("127.0.0.1", port_b, timeout=10.0)
         args_b = ["-H", f"http://127.0.0.1:{port_b}", "-t", TEST_TOKEN]
-        info_b0 = _wait_opsctl_info(binaries.opsctl, args_b)
+        info_b0 = wait_opsctl_info(binaries.opsctl, args_b)
         assert info_b0["node_id"] == "symlink-v1"
 
         # 1) Point symlink to slow failing probe:
@@ -434,7 +342,7 @@ def test_inplace_rename_symlink_switch_flag_value_and_sigterm_priority(
         data_b = json.loads(res_b.stdout.decode("utf-8"))
         assert data_b["executable"] == str(cur_link)
 
-        _wait_opsctl_info(
+        wait_opsctl_info(
             binaries.opsctl,
             args_b,
             predicate=lambda d: d.get("node_id") == "symlink-v2",
@@ -479,7 +387,6 @@ def test_reverse_ws_reverse_http_and_mqtt_restart(
     cfg_dir = compose_harness.run_dir / f"restart_multi_{uuid.uuid4().hex[:6]}"
     cfg_dir.mkdir(mode=0o755, exist_ok=True)
     os.chmod(cfg_dir, 0o755)
-    spawned: list[str] = []
 
     async def _run_reverse_ws_and_http() -> None:
         hub = ConsoleHub(token=TEST_TOKEN)
@@ -507,12 +414,12 @@ def test_reverse_ws_reverse_http_and_mqtt_restart(
                 )
                 os.chmod(http_cfg, 0o644)
 
-                _spawn_agent(
-                    compose_harness, spawned, "agent-rev-ws-rs", binaries.full,
+                compose_harness.spawn_agent(
+                    "agent-rev-ws-rs", binaries.full,
                     ["-c", "/cfg/rev-ws.conf"], extra_volumes=[f"{cfg_dir}:/cfg:ro"],
                 )
-                _spawn_agent(
-                    compose_harness, spawned, "agent-rev-http-rs", binaries.full,
+                compose_harness.spawn_agent(
+                    "agent-rev-http-rs", binaries.full,
                     ["-c", "/cfg/rev-http.conf"], extra_volumes=[f"{cfg_dir}:/cfg:ro"],
                 )
 
@@ -594,8 +501,8 @@ def test_reverse_ws_reverse_http_and_mqtt_restart(
         )
         os.chmod(mqtt_cfg, 0o644)
 
-        _spawn_agent(
-            compose_harness, spawned, "agent-mqtt-rs", binaries.full,
+        compose_harness.spawn_agent(
+            "agent-mqtt-rs", binaries.full,
             ["-c", "/cfg/mqtt.conf"], extra_volumes=[f"{cfg_dir}:/cfg:ro"],
         )
 
@@ -659,5 +566,5 @@ def test_reverse_ws_reverse_http_and_mqtt_restart(
             time.sleep(0.4)
         assert restarted, "MQTT agent did not converge with reload_count==0 after restart"
     finally:
-        _cleanup_containers(spawned)
+        compose_harness.cleanup_spawned()
         shutil.rmtree(cfg_dir, ignore_errors=True)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import shutil
 import socket
@@ -349,6 +350,47 @@ def hash_file(path: Path) -> tuple[int, str]:
     return total, h.hexdigest()
 
 
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def wait_tcp_sync(host: str, port: int, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    last_err: Exception | None = None
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=1.0):
+                return
+        except OSError as exc:
+            last_err = exc
+            time.sleep(0.1)
+    raise AssertionError(f"TCP {host}:{port} not reachable in {timeout}s: {last_err}")
+
+
+def wait_opsctl_info(
+    opsctl_bin: Path,
+    base_args: list[str],
+    *,
+    timeout: float = 12.0,
+    predicate: Any = None,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    last_err = ""
+    while time.monotonic() < deadline:
+        res = run_opsctl(opsctl_bin, [*base_args, "info", "--json"], timeout=8.0)
+        if res.returncode == 0:
+            data = json.loads(res.stdout.decode("utf-8"))
+            if predicate is None or predicate(data):
+                return data
+            last_err = f"predicate not matched: {data}"
+        else:
+            last_err = res.stderr.decode("utf-8", errors="replace").strip()
+        time.sleep(0.25)
+    raise AssertionError(f"opsctl info did not converge in {timeout}s: {last_err}")
+
+
 async def wait_tcp(host: str, port: int, timeout: float = 10.0) -> None:
     deadline = time.monotonic() + timeout
     last_err: Exception | None = None
@@ -457,8 +499,10 @@ class ComposeHarness:
         self._write_env_file()
 
         self.self_cid = _detect_self_container_id()
-        self._connected_edge_net = False
+        self._connected_networks: set[str] = set()
         self._active_profiles: list[str] = []
+        self._adhoc_network: str | None = None
+        self._spawned_containers: list[str] = []
 
     def _write_env_file(self) -> None:
         lines = [
@@ -543,25 +587,113 @@ class ComposeHarness:
         self._run_compose(args, profiles=profiles)
         self.ensure_self_connected()
 
-    def ensure_self_connected(self) -> None:
-        if not self.self_cid or self._connected_edge_net:
+    def ensure_self_connected(self, network_name: str | None = None) -> None:
+        net = network_name or self.edge_network_name
+        if not self.self_cid or net in self._connected_networks:
             return
         res = subprocess.run(
-            ["docker", "network", "connect", self.edge_network_name, self.self_cid],
+            ["docker", "network", "connect", net, self.self_cid],
             capture_output=True,
             text=True,
         )
         if res.returncode != 0 and "already exists" not in res.stderr:
-            raise RuntimeError(f"Failed to connect self to {self.edge_network_name}: {res.stderr}")
-        self._connected_edge_net = True
+            raise RuntimeError(f"Failed to connect self to {net}: {res.stderr}")
+        self._connected_networks.add(net)
+
+    def ensure_network(self) -> str:
+        """Return an active Docker network for ad-hoc containers without starting dummy compose services."""
+        if self._active_profiles:
+            return self.edge_network_name
+        if self._adhoc_network is None:
+            net = f"{self.project}_adhoc_net"
+            subprocess.run(
+                ["docker", "network", "create", net],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self._adhoc_network = net
+        self.ensure_self_connected(self._adhoc_network)
+        return self._adhoc_network
+
+    def spawn_agent(
+        self,
+        alias: str,
+        bin_path: Path,
+        args: list[str],
+        *,
+        network: str | None = None,
+        env: dict[str, str] | None = None,
+        extra_volumes: list[str] | None = None,
+        expose_port: int | None = None,
+        mount_jail: bool = True,
+    ) -> tuple[str, str, int]:
+        """Start an ephemeral opslet container tracked for automatic teardown."""
+        net_name = network or self.ensure_network()
+        cname = f"{self.project}-{alias}-{uuid.uuid4().hex[:6]}"
+        cmd = [
+            "docker", "run", "-d", "--name", cname,
+            "--user", f"{os.getuid()}:{os.getgid()}",
+            "--network", net_name,
+            "--network-alias", alias,
+            "-v", f"{bin_path}:/usr/local/bin/opslet:ro",
+        ]
+        if mount_jail:
+            cmd.extend(["-v", f"{self.jail_dir}:/workspace/jail"])
+        for vol in extra_volumes or []:
+            cmd.extend(["-v", vol])
+        for k, v in (env or {}).items():
+            cmd.extend(["-e", f"{k}={v}"])
+        if not self.self_cid:
+            cmd.extend(["--add-host", "host.docker.internal:host-gateway"])
+        if expose_port is not None and not self.self_cid:
+            cmd.extend(["-p", f"127.0.0.1::{expose_port}"])
+        cmd.extend([self.agent_image, "/usr/local/bin/opslet", *args])
+        self._spawned_containers.append(cname)
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"Failed to spawn container '{cname}' (rc={res.returncode}):\n"
+                f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+            )
+        if expose_port is None:
+            return cname, alias, 0
+        if self.self_cid:
+            self.ensure_self_connected(net_name)
+            return cname, alias, expose_port
+        port_res = subprocess.run(
+            ["docker", "port", cname, str(expose_port)],
+            capture_output=True,
+            text=True,
+        )
+        port_lines = [ln.strip() for ln in port_res.stdout.splitlines() if ln.strip()]
+        if port_res.returncode != 0 or not port_lines:
+            logs = subprocess.run(
+                ["docker", "logs", "--tail=60", cname],
+                capture_output=True,
+                text=True,
+            )
+            raise RuntimeError(
+                f"Could not resolve exposed port {expose_port} for '{cname}' "
+                f"(rc={port_res.returncode}, stderr={port_res.stderr.strip()!r}):\n"
+                f"{logs.stdout}{logs.stderr}"
+            )
+        _, mapped = port_lines[-1].rsplit(":", 1)
+        return cname, "127.0.0.1", int(mapped)
+
+    def cleanup_spawned(self) -> None:
+        while self._spawned_containers:
+            cname = self._spawned_containers.pop()
+            subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
 
     def hub_upstream_for_nginx(self, hub_port: int) -> str:
         if self.self_cid:
-            self.ensure_self_connected()
+            net = self.edge_network_name if self._active_profiles else self.ensure_network()
+            self.ensure_self_connected(net)
             res = subprocess.run(
                 [
                     "docker", "inspect",
-                    "-f", f'{{{{(index .NetworkSettings.Networks "{self.edge_network_name}").IPAddress}}}}',
+                    "-f", f'{{{{(index .NetworkSettings.Networks "{net}").IPAddress}}}}',
                     self.self_cid,
                 ],
                 capture_output=True,
@@ -570,7 +702,7 @@ class ComposeHarness:
             )
             ip = res.stdout.strip()
             if not ip:
-                raise RuntimeError(f"Could not determine self IP on {self.edge_network_name}")
+                raise RuntimeError(f"Could not determine self IP on {net}")
             return f"{ip}:{hub_port}"
         return f"host.docker.internal:{hub_port}"
 
@@ -585,24 +717,9 @@ class ComposeHarness:
         return "127.0.0.1", int(port_str)
 
     def host_target(self, service: str, container_port: int) -> str:
-        """Return a host:port reachable from *inside* a compose container (rc dir is bind-mounted)."""
-        if self.self_cid:
-            self.ensure_self_connected()
-            res = subprocess.run(
-                [
-                    "docker", "inspect",
-                    "-f", f'{{{{(index .NetworkSettings.Networks "{self.edge_network_name}").IPAddress}}}}',
-                    self.self_cid,
-                ],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            ip = res.stdout.strip()
-            if not ip:
-                raise RuntimeError(f"Could not determine self IP on {self.edge_network_name}")
-            return f"{ip}:{container_port}"
-        return f"host.docker.internal:{container_port}"
+        """Return a host:port reachable from *inside* a compose container."""
+        del service
+        return self.hub_upstream_for_nginx(container_port)
 
     def service_url(self, service: str, container_port: int, scheme: str = "http", path: str = "") -> str:
         host, port = self.service_endpoint(service, container_port)
@@ -646,18 +763,33 @@ class ComposeHarness:
     def close(self, failed: bool = False) -> None:
         try:
             if failed:
-                logs = self.dump_logs()
-                if logs.strip():
-                    print(f"\n=== Docker Compose Logs ({self.project}) ===\n{logs}\n")
+                if self._active_profiles:
+                    logs = self.dump_logs()
+                    if logs.strip():
+                        print(f"\n=== Docker Compose Logs ({self.project}) ===\n{logs}\n")
+                for cname in self._spawned_containers:
+                    res = subprocess.run(
+                        ["docker", "logs", "--tail=120", cname],
+                        capture_output=True,
+                        text=True,
+                    )
+                    out = (res.stdout + res.stderr).strip()
+                    if out:
+                        print(f"\n=== Spawned Container Logs ({cname}) ===\n{out}\n")
         finally:
-            if self.self_cid and self._connected_edge_net:
-                subprocess.run(
-                    ["docker", "network", "disconnect", self.edge_network_name, self.self_cid],
-                    capture_output=True,
-                )
-                self._connected_edge_net = False
-            profiles = self._active_profiles or ["direct", "tls", "nginx", "nginx-rev", "mqtt", "mqtt-agents"]
-            self._run_compose(["down", "-v", "--remove-orphans"], profiles=profiles, check=False)
+            self.cleanup_spawned()
+            if self.self_cid:
+                for net in list(self._connected_networks):
+                    subprocess.run(
+                        ["docker", "network", "disconnect", net, self.self_cid],
+                        capture_output=True,
+                    )
+                self._connected_networks.clear()
+            if self._active_profiles:
+                self._run_compose(["down", "-v", "--remove-orphans"], profiles=self._active_profiles, check=False)
+            if self._adhoc_network is not None:
+                subprocess.run(["docker", "network", "rm", self._adhoc_network], capture_output=True)
+                self._adhoc_network = None
             shutil.rmtree(self.run_dir, ignore_errors=True)
 
 
@@ -703,7 +835,7 @@ def run_opsctl_in_container(
     cmd = [
         "docker", "run", "--rm", "-i",
         "--user", f"{os.getuid()}:{os.getgid()}",
-        "--network", harness.edge_network_name,
+        "--network", harness.ensure_network(),
         "--add-host", "host.docker.internal:host-gateway",
         "-v", f"{harness.binaries.opsctl}:/usr/local/bin/opsctl:ro",
         "-v", f"{harness.pki.ca_crt}:/certs/ca.crt:ro",

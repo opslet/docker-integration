@@ -15,7 +15,7 @@
    - `ubuntu:24.04`（Agent 运行容器，同时兼容动态 glibc 与静态 musl 产物）
    - `nginx:alpine`（正向/反向代理网关）
    - `eclipse-mosquitto:2`（MQTT Broker，暴露 `1883` TCP、`8883` mTLS、`9001` WebSocket 监听）
-3. **宿主机工具**：`openssl` CLI（用于测试期生成临时 CA 与服务端/客户端证书）与 `Node.js >= 22.18`（用于 `test_mqtt_mosquitto.py` 直接加载并驱动 `../web-console/src/client/nodeConnection.ts` 进行 MQTT-over-WS 验证）。
+3. **宿主机工具**：`openssl` CLI（用于测试期生成临时 CA 与服务端/客户端证书）与 `Node.js >= 22.18`（用于驱动 `../web-console/src/client/nodeConnection.ts` 进行 MQTT-over-WS/加密验证，以及驱动已构建的 `../sdk-js/dist` 进行 `@opslet/sdk` 跨端互通验证；可通过 `OPSLET_SDK_JS_ROOT` 覆盖路径，运行前须在 `../sdk-js` 执行 `npm run build`）。
 4. **宿主机 Python 环境**：在 `docker-integration/` 下创建独立虚拟环境并安装 `requirements.txt`（包含 `pytest`、`pytest-asyncio`、`uvicorn` 及 `opslet-sdk[mqtt,crypto]`）：
 
 ```bash
@@ -79,6 +79,7 @@ done
 .venv/bin/pytest -v tests/test_profiles_matrix.py
 .venv/bin/pytest -v tests/test_config_reload.py      # --check-config、进程内 sys.reload / sys.reload.confirm、超时自动回滚、防重放保留与 SIGHUP
 .venv/bin/pytest -v tests/test_process_restart.py    # 全五类传输 sys.restart、原地替换与软链切换、预检拦截、互斥守卫与外部停机优先
+.venv/bin/pytest -v tests/test_sdk_js_interop.py     # @opslet/sdk（sdk-js）直连/反向/MQTT 全链路互通、多控制端、AUTH_RESET、LWT 与载荷加密
 ```
 
 ## 4. 目录结构说明

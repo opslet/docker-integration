@@ -32,28 +32,12 @@ from conftest import (
     MQTT_USER,
     TEST_TOKEN,
     UvicornServerRunner,
+    free_port,
     run_opsctl,
     run_opsctl_in_container,
+    wait_opsctl_info,
+    wait_tcp_sync,
 )
-
-
-def _wait_tcp_sync(host: str, port: int, timeout: float = 10.0) -> None:
-    deadline = time.monotonic() + timeout
-    last_err: Exception | None = None
-    while time.monotonic() < deadline:
-        try:
-            with socket.create_connection((host, port), timeout=1.0):
-                return
-        except OSError as exc:
-            last_err = exc
-            time.sleep(0.1)
-    raise AssertionError(f"TCP {host}:{port} not reachable in {timeout}s: {last_err}")
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 def _gen_self_signed_cert(out_dir: Path, prefix: str, cn: str) -> tuple[Path, Path]:
@@ -74,77 +58,6 @@ def _gen_self_signed_cert(out_dir: Path, prefix: str, cn: str) -> tuple[Path, Pa
     os.chmod(cert, 0o644)
     os.chmod(key, 0o644)
     return cert, key
-
-
-def _spawn_agent(
-    harness: ComposeHarness,
-    spawned: list[str],
-    alias: str,
-    bin_path: Path,
-    args: list[str],
-    *,
-    env: dict[str, str] | None = None,
-    extra_volumes: list[str] | None = None,
-    expose_port: int | None = None,
-) -> tuple[str, str, int]:
-    cname = f"{harness.project}-{alias}-{uuid.uuid4().hex[:6]}"
-    cmd = [
-        "docker", "run", "-d", "--name", cname,
-        "--user", f"{os.getuid()}:{os.getgid()}",
-        "--network", harness.edge_network_name,
-        "--network-alias", alias,
-        "-v", f"{bin_path}:/usr/local/bin/opslet:ro",
-        "-v", f"{harness.jail_dir}:/workspace/jail",
-    ]
-    for vol in extra_volumes or []:
-        cmd.extend(["-v", vol])
-    for k, v in (env or {}).items():
-        cmd.extend(["-e", f"{k}={v}"])
-    if not harness.self_cid:
-        cmd.extend(["--add-host", "host.docker.internal:host-gateway"])
-    if expose_port is not None and not harness.self_cid:
-        cmd.extend(["-p", f"127.0.0.1::{expose_port}"])
-    cmd.extend([harness.agent_image, "/usr/local/bin/opslet", *args])
-    subprocess.run(cmd, check=True, capture_output=True, text=True)
-    spawned.append(cname)
-    if expose_port is None:
-        return cname, alias, 0
-    if harness.self_cid:
-        harness.ensure_self_connected()
-        return cname, alias, expose_port
-    port_out = subprocess.check_output(
-        ["docker", "port", cname, str(expose_port)],
-        text=True,
-    ).strip().splitlines()[-1]
-    _, mapped = port_out.rsplit(":", 1)
-    return cname, "127.0.0.1", int(mapped)
-
-
-def _cleanup_containers(spawned: list[str]) -> None:
-    for cname in spawned:
-        subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
-
-
-def _wait_opsctl_info(
-    opsctl_bin: Path,
-    base_args: list[str],
-    *,
-    timeout: float = 10.0,
-    predicate: Any = None,
-) -> dict[str, Any]:
-    deadline = time.monotonic() + timeout
-    last_err = ""
-    while time.monotonic() < deadline:
-        res = run_opsctl(opsctl_bin, [*base_args, "info", "--json"], timeout=8.0)
-        if res.returncode == 0:
-            data = json.loads(res.stdout.decode("utf-8"))
-            if predicate is None or predicate(data):
-                return data
-            last_err = f"predicate not matched: {data}"
-        else:
-            last_err = res.stderr.decode("utf-8", errors="replace").strip()
-        time.sleep(0.25)
-    raise AssertionError(f"opsctl info did not converge in {timeout}s: {last_err}")
 
 
 def test_check_config_offline_validation(binaries: BinarySet, tmp_path: Path) -> None:
@@ -253,7 +166,6 @@ def test_direct_http_ws_reload_confirm_rollback_replay_and_guards(
     timeout rollback (in-memory only), conflict guard, HTTP anti-replay preservation,
     and POSIX SIGHUP in a real container.
     """
-    compose_harness.up(["direct"])
     cfg_dir = compose_harness.run_dir / f"reload_cfg_{uuid.uuid4().hex[:6]}"
     cfg_dir.mkdir(mode=0o755, exist_ok=True)
     os.chmod(cfg_dir, 0o755)
@@ -272,22 +184,19 @@ def test_direct_http_ws_reload_confirm_rollback_replay_and_guards(
         os.chmod(cfg_file, 0o644)
 
     write_cfg()
-    spawned: list[str] = []
     try:
-        cname, host, port = _spawn_agent(
-            compose_harness,
-            spawned,
+        cname, host, port = compose_harness.spawn_agent(
             "agent-reload-dir",
             binaries.full,
             ["-c", "/cfg/opslet.conf"],
             extra_volumes=[f"{cfg_dir}:/cfg:ro"],
             expose_port=8380,
         )
-        _wait_tcp_sync(host, port, timeout=15.0)
+        wait_tcp_sync(host, port, timeout=15.0)
         base_url = f"http://{host}:{port}"
         base_args = ["-H", base_url, "-t", TEST_TOKEN]
 
-        info0 = _wait_opsctl_info(binaries.opsctl, base_args)
+        info0 = wait_opsctl_info(binaries.opsctl, base_args)
         assert info0["reload_count"] == 0
         assert info0["last_reload_status"] == "none"
         assert info0["reload_pending_confirm"] is False
@@ -375,7 +284,7 @@ def test_direct_http_ws_reload_confirm_rollback_replay_and_guards(
                 await client.close()
 
         asyncio.run(_check_active_task_and_upload_guards())
-        info_after_forced = _wait_opsctl_info(
+        info_after_forced = wait_opsctl_info(
             binaries.opsctl,
             base_args,
             predicate=lambda d: d.get("reload_count") == 1 and d.get("active_tasks") == 0,
@@ -397,7 +306,7 @@ def test_direct_http_ws_reload_confirm_rollback_replay_and_guards(
         assert rl_data["confirm_timeout_sec"] == 5
 
         enc_args = ["-H", base_url, "-t", TEST_TOKEN, "--encrypt"]
-        info_pending = _wait_opsctl_info(
+        info_pending = wait_opsctl_info(
             binaries.opsctl,
             [*enc_args, "--proto", "ws"],
             predicate=lambda d: d.get("reload_count") == 2,
@@ -421,7 +330,7 @@ def test_direct_http_ws_reload_confirm_rollback_replay_and_guards(
 
         # Wait past original 5s timeout and verify config stayed encrypted
         time.sleep(5.5)
-        info_confirmed = _wait_opsctl_info(binaries.opsctl, enc_args)
+        info_confirmed = wait_opsctl_info(binaries.opsctl, enc_args)
         assert info_confirmed["reload_pending_confirm"] is False
         assert info_confirmed["last_reload_status"] == "ok"
         assert info_confirmed["reload_count"] == 2
@@ -437,7 +346,7 @@ def test_direct_http_ws_reload_confirm_rollback_replay_and_guards(
 
         # Wait for 3s confirm window to expire and roll back to old in-memory config
         time.sleep(4.2)
-        info_rb = _wait_opsctl_info(
+        info_rb = wait_opsctl_info(
             binaries.opsctl,
             enc_args,
             predicate=lambda d: d.get("last_reload_status") == "rolled_back",
@@ -452,7 +361,7 @@ def test_direct_http_ws_reload_confirm_rollback_replay_and_guards(
         assert run_opsctl(
             binaries.opsctl, [*enc_args, "reload", "--confirm-timeout", "0", "--json"]
         ).returncode == 0
-        _wait_opsctl_info(
+        wait_opsctl_info(
             binaries.opsctl,
             base_args,
             predicate=lambda d: d.get("reload_count") == 4,
@@ -473,7 +382,7 @@ def test_direct_http_ws_reload_confirm_rollback_replay_and_guards(
             assert run_opsctl(
                 binaries.opsctl, [*base_args, "reload", "--confirm-timeout", "0", "--json"]
             ).returncode == 0
-            _wait_opsctl_info(
+            wait_opsctl_info(
                 binaries.opsctl,
                 base_args,
                 predicate=lambda d: d.get("reload_count") == 5,
@@ -484,19 +393,19 @@ def test_direct_http_ws_reload_confirm_rollback_replay_and_guards(
         # 6. POSIX SIGHUP reload twice (verifies sigaction does not reset to SIG_DFL)
         write_cfg(token=TEST_TOKEN, encrypt=False, log_level="warn")
         subprocess.run(["docker", "kill", "-s", "HUP", cname], check=True, capture_output=True)
-        _wait_opsctl_info(
+        wait_opsctl_info(
             binaries.opsctl,
             base_args,
             predicate=lambda d: d.get("reload_count") == 6 and d.get("last_reload_status") == "ok",
         )
         subprocess.run(["docker", "kill", "-s", "HUP", cname], check=True, capture_output=True)
-        _wait_opsctl_info(
+        wait_opsctl_info(
             binaries.opsctl,
             base_args,
             predicate=lambda d: d.get("reload_count") == 7 and d.get("last_reload_status") == "ok",
         )
     finally:
-        _cleanup_containers(spawned)
+        compose_harness.cleanup_spawned()
 
 
 def test_immediate_rollback_on_port_conflict_and_no_config_cert_refresh(
@@ -506,8 +415,8 @@ def test_immediate_rollback_on_port_conflict_and_no_config_cert_refresh(
     """Verify immediate rollback when new listen port is already occupied (reload_count unchanged),
     and hot TLS certificate reload when started without -c.
     """
-    port1 = _free_port()
-    port2 = _free_port()
+    port1 = free_port()
+    port2 = free_port()
     cfg_file = tmp_path / "agent.conf"
     cfg_file.write_text(
         f"node_id = host-rb\n"
@@ -528,9 +437,9 @@ def test_immediate_rollback_on_port_conflict_and_no_config_cert_refresh(
         stderr=subprocess.PIPE,
     )
     try:
-        _wait_tcp_sync("127.0.0.1", port1, timeout=10.0)
+        wait_tcp_sync("127.0.0.1", port1, timeout=10.0)
         base_args = ["-H", f"http://127.0.0.1:{port1}", "-t", TEST_TOKEN]
-        info0 = _wait_opsctl_info(binaries.opsctl, base_args)
+        info0 = wait_opsctl_info(binaries.opsctl, base_args)
         assert info0["reload_count"] == 0
 
         # Change config to occupied port2 and reload with confirm_timeout=0
@@ -544,7 +453,7 @@ def test_immediate_rollback_on_port_conflict_and_no_config_cert_refresh(
         assert res.returncode == 0, res.stderr.decode()
 
         # Agent must immediately roll back to port1 without incrementing reload_count
-        info_after = _wait_opsctl_info(
+        info_after = wait_opsctl_info(
             binaries.opsctl,
             base_args,
             predicate=lambda d: d.get("last_reload_status") == "rolled_back",
@@ -560,7 +469,7 @@ def test_immediate_rollback_on_port_conflict_and_no_config_cert_refresh(
         blocker.close()
 
     # No -c startup with HTTPS cert: reload returns config_path="" and refreshes rotated cert on disk
-    tls_port = _free_port()
+    tls_port = free_port()
     cert1, key1 = _gen_self_signed_cert(tmp_path, "rot1", "cert-v1.local")
     cert2, key2 = _gen_self_signed_cert(tmp_path, "rot2", "cert-v2.local")
     live_cert = tmp_path / "live.crt"
@@ -595,7 +504,7 @@ def test_immediate_rollback_on_port_conflict_and_no_config_cert_refresh(
         stderr=subprocess.PIPE,
     )
     try:
-        _wait_tcp_sync("127.0.0.1", tls_port, timeout=10.0)
+        wait_tcp_sync("127.0.0.1", tls_port, timeout=10.0)
         assert "cert-v1.local" in _fetch_peer_cn(tls_port)
 
         shutil.copyfile(cert2, live_cert)
@@ -609,7 +518,7 @@ def test_immediate_rollback_on_port_conflict_and_no_config_cert_refresh(
         rl_data = json.loads(res_rb.stdout.decode("utf-8"))
         assert rl_data["config_path"] == ""
 
-        _wait_opsctl_info(
+        wait_opsctl_info(
             binaries.opsctl,
             tls_args,
             predicate=lambda d: d.get("reload_count") == 1 and d.get("reload_pending_confirm") is True,
@@ -617,7 +526,7 @@ def test_immediate_rollback_on_port_conflict_and_no_config_cert_refresh(
         assert "cert-v2.local" in _fetch_peer_cn(tls_port)
 
         time.sleep(3.8)
-        _wait_opsctl_info(
+        wait_opsctl_info(
             binaries.opsctl,
             tls_args,
             predicate=lambda d: d.get("last_reload_status") == "rolled_back",
@@ -627,7 +536,7 @@ def test_immediate_rollback_on_port_conflict_and_no_config_cert_refresh(
         # Now reload with confirm_timeout=0 so rotated cert-v2.local stays active
         res = run_opsctl(binaries.opsctl, [*tls_args, "reload", "--confirm-timeout", "0", "--json"])
         assert res.returncode == 0, res.stderr.decode()
-        _wait_opsctl_info(
+        wait_opsctl_info(
             binaries.opsctl,
             tls_args,
             predicate=lambda d: d.get("reload_count") == 2 and d.get("last_reload_status") == "ok",
@@ -653,8 +562,6 @@ def test_reverse_ws_reverse_http_and_mqtt_reload(
     cfg_dir = compose_harness.run_dir / f"multi_cfg_{uuid.uuid4().hex[:6]}"
     cfg_dir.mkdir(mode=0o755, exist_ok=True)
     os.chmod(cfg_dir, 0o755)
-
-    spawned: list[str] = []
 
     async def _run_reverse_ws_and_http() -> None:
         hub = ConsoleHub(token=TEST_TOKEN)
@@ -684,12 +591,12 @@ def test_reverse_ws_reverse_http_and_mqtt_reload(
                 )
                 os.chmod(http_cfg, 0o644)
 
-                _spawn_agent(
-                    compose_harness, spawned, "agent-rev-ws-rl", binaries.full,
+                compose_harness.spawn_agent(
+                    "agent-rev-ws-rl", binaries.full,
                     ["-c", "/cfg/rev-ws.conf"], extra_volumes=[f"{cfg_dir}:/cfg:ro"],
                 )
-                _spawn_agent(
-                    compose_harness, spawned, "agent-rev-http-rl", binaries.full,
+                compose_harness.spawn_agent(
+                    "agent-rev-http-rl", binaries.full,
                     ["-c", "/cfg/rev-http.conf"], extra_volumes=[f"{cfg_dir}:/cfg:ro"],
                 )
 
@@ -803,8 +710,8 @@ def test_reverse_ws_reverse_http_and_mqtt_reload(
             encoding="utf-8",
         )
         os.chmod(mqtt_cfg, 0o644)
-        _spawn_agent(
-            compose_harness, spawned, "agent-mqtt-rl", binaries.full,
+        compose_harness.spawn_agent(
+            "agent-mqtt-rl", binaries.full,
             ["-c", "/cfg/mqtt.conf"], extra_volumes=[f"{cfg_dir}:/cfg:ro"],
         )
 
@@ -862,4 +769,4 @@ def test_reverse_ws_reverse_http_and_mqtt_reload(
         assert r_cf.returncode == 0, r_cf.stderr.decode()
         assert json.loads(r_cf.stdout.decode("utf-8"))["confirmed"] is True
     finally:
-        _cleanup_containers(spawned)
+        compose_harness.cleanup_spawned()

@@ -15,7 +15,7 @@ This directory provides a Docker integration test suite based on **host-side `py
    - `ubuntu:24.04` (agent runtime container, compatible with both dynamic glibc and static musl binaries)
    - `nginx:alpine` (forward/reverse proxy gateway)
    - `eclipse-mosquitto:2` (MQTT broker exposing `1883` TCP, `8883` mTLS, and `9001` WebSocket)
-3. **Host tools**: `openssl` CLI (for generating temporary CA and server/client certificates during tests) and `Node.js >= 22.18` (used by `test_mqtt_mosquitto.py` to directly load and drive `../web-console/src/client/nodeConnection.ts` for MQTT-over-WS verification).
+3. **Host tools**: `openssl` CLI (for generating temporary CA and server/client certificates during tests) and `Node.js >= 22.18` (used by `test_mqtt_mosquitto.py` and `test_payload_encryption.py` to drive `../web-console/src/client/nodeConnection.ts`, and by `test_sdk_js_interop.py` to drive built `../sdk-js/dist` artifacts; override path via `OPSLET_SDK_JS_ROOT` and build `sdk-js` first via `cd ../sdk-js && npm run build`).
 4. **Host Python environment**: Create a standalone virtual environment under `docker-integration/` and install `requirements.txt` (includes `pytest`, `pytest-asyncio`, `uvicorn`, and `opslet-sdk[mqtt,crypto]`):
 
 ```bash
@@ -79,6 +79,7 @@ Run individual test modules:
 .venv/bin/pytest -v tests/test_profiles_matrix.py
 .venv/bin/pytest -v tests/test_config_reload.py      # --check-config, in-process sys.reload / sys.reload.confirm, timeout auto-rollback, replay preservation & SIGHUP
 .venv/bin/pytest -v tests/test_process_restart.py    # cross-platform sys.restart across HTTP/WS/Reverse/MQTT, in-place/symlink switch, preflight & SIGTERM priority
+.venv/bin/pytest -v tests/test_sdk_js_interop.py     # @opslet/sdk (sdk-js) Direct/Reverse/MQTT interoperability, multi-controller, AUTH_RESET, LWT & payload encryption
 ```
 
 ## 4. Directory Layout
