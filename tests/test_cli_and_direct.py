@@ -704,11 +704,11 @@ async def test_pure_ws_listen_rejects_plain_http(
             subprocess.run(["docker", "network", "rm", net_name], capture_output=True)
 
 
-async def test_tls_insecure_positive_and_mutex(
+async def test_tls_insecure_positive_and_precedence(
     compose_harness: ComposeHarness,
     binaries: BinarySet,
 ) -> None:
-    """Verify --tls-insecure / OPSLET_TLS_INSECURE against one-way HTTPS and mutex rules."""
+    """Verify --tls-insecure / OPSLET_TLS_INSECURE against one-way HTTPS and CA precedence."""
     compose_harness.up(["direct"], services=["agent-direct"])
     pki = compose_harness.pki
     cname = f"{compose_harness.project}-oneway-tls-{uuid.uuid4().hex[:6]}"
@@ -765,34 +765,43 @@ async def test_tls_insecure_positive_and_mutex(
             )
             assert ok_env.returncode == 0, ok_env.stderr.decode(errors="replace")
 
-            # Mutex: --tls-ca + --tls-insecure rejected
-            mutex_cli = run_opsctl(
+            # Coexistence: --tls-insecure takes precedence over and ignores --tls-ca
+            coexist_cli = run_opsctl(
                 binaries.opsctl,
-                ["-H", tls_url, "-t", TEST_TOKEN, "--proto", proto, "--tls-ca", str(pki.ca_crt), "--tls-insecure", "ping"],
+                ["-H", tls_url, "-t", TEST_TOKEN, "--proto", proto, "--tls-ca", str(pki.ca_crt), "--tls-insecure", "-j", "ping"],
                 timeout=10.0,
             )
-            assert mutex_cli.returncode != 0
+            assert coexist_cli.returncode == 0, coexist_cli.stderr.decode(errors="replace")
 
-        # Agent mutex: --tls-client-ca + --tls-insecure rejected
-        bad_agent = subprocess.run(
-            [
-                "docker", "run", "--rm",
-                "--user", f"{os.getuid()}:{os.getgid()}",
-                "-v", f"{binaries.full}:/usr/local/bin/opslet:ro",
-                "-v", f"{compose_harness.certs_dir}:/certs:ro",
-                compose_harness.agent_image,
-                "/usr/local/bin/opslet",
-                "--listen", "http://0.0.0.0:8380",
-                "--token", TEST_TOKEN,
-                "--tls-client-ca", "/certs/ca.crt",
-                "--tls-insecure",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=15.0,
-        )
-        assert bad_agent.returncode != 0
-        assert "cannot be used together" in bad_agent.stderr
+            coexist_bad_ca_cli = run_opsctl(
+                binaries.opsctl,
+                ["-H", tls_url, "-t", TEST_TOKEN, "--proto", proto, "--tls-ca", "/nonexistent/ca.crt", "--tls-insecure", "-j", "ping"],
+                timeout=10.0,
+            )
+            assert coexist_bad_ca_cli.returncode == 0, coexist_bad_ca_cli.stderr.decode(errors="replace")
+
+        # Agent coexistence: --tls-insecure takes precedence over and ignores --tls-client-ca
+        for client_ca_arg in ("/certs/ca.crt", "/certs/nonexistent-ca.crt"):
+            ok_agent = subprocess.run(
+                [
+                    "docker", "run", "--rm",
+                    "--user", f"{os.getuid()}:{os.getgid()}",
+                    "-v", f"{binaries.full}:/usr/local/bin/opslet:ro",
+                    "-v", f"{compose_harness.certs_dir}:/certs:ro",
+                    compose_harness.agent_image,
+                    "/usr/local/bin/opslet",
+                    "--listen", "http://0.0.0.0:8380",
+                    "--console", "https://127.0.0.1:8443",
+                    "--token", TEST_TOKEN,
+                    "--tls-client-ca", client_ca_arg,
+                    "--tls-insecure",
+                    "--check-config",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+            )
+            assert ok_agent.returncode == 0, ok_agent.stderr
 
         # Agent allowed: --tls-server-ca (server mTLS) + --tls-insecure (outbound) coexist
         cname_co = f"{compose_harness.project}-mtls-insec-{uuid.uuid4().hex[:6]}"
