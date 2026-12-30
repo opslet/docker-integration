@@ -780,14 +780,14 @@ async def test_tls_insecure_positive_and_precedence(
     binaries: BinarySet,
 ) -> None:
     """Verify --tls-insecure / OPSLET_TLS_INSECURE against one-way HTTPS and CA precedence."""
-    compose_harness.up(["direct"], services=["agent-direct"])
+    net_name = compose_harness.ensure_network()
     pki = compose_harness.pki
     cname = f"{compose_harness.project}-oneway-tls-{uuid.uuid4().hex[:6]}"
     try:
         cmd = [
             "docker", "run", "-d", "--name", cname,
             "--user", f"{os.getuid()}:{os.getgid()}",
-            "--network", compose_harness.edge_network_name,
+            "--network", net_name,
             "--network-alias", "agent-tls",
             "-v", f"{binaries.full}:/usr/local/bin/opslet:ro",
             "-v", f"{compose_harness.certs_dir}:/certs:ro",
@@ -880,8 +880,8 @@ async def test_tls_insecure_positive_and_precedence(
             co_cmd = [
                 "docker", "run", "-d", "--name", cname_co,
                 "--user", f"{os.getuid()}:{os.getgid()}",
-                "--network", compose_harness.edge_network_name,
-                "--network-alias", "agent-direct",
+                "--network", net_name,
+                "--network-alias", "agent-sym-tls",
                 "-v", f"{binaries.full}:/usr/local/bin/opslet:ro",
                 "-v", f"{compose_harness.certs_dir}:/certs:ro",
             ]
@@ -900,7 +900,7 @@ async def test_tls_insecure_positive_and_precedence(
             ])
             subprocess.run(co_cmd, check=True, capture_output=True, text=True)
             if compose_harness.self_cid:
-                co_h, co_p = "agent-direct", 8443
+                co_h, co_p = "agent-sym-tls", 8443
             else:
                 co_out = subprocess.check_output(["docker", "port", cname_co, "8443"], text=True).strip().splitlines()[-1]
                 _, co_mapped = co_out.rsplit(":", 1)

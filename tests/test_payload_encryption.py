@@ -190,7 +190,12 @@ async def _run_web_console_smoke(
         stderr=asyncio.subprocess.PIPE,
         env=env,
     )
-    stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=60.0)
+    try:
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=60.0)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
     out_text = stdout_b.decode("utf-8", errors="replace").strip()
     err_text = stderr_b.decode("utf-8", errors="replace").strip()
     assert proc.returncode == 0, (

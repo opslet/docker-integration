@@ -466,6 +466,7 @@ def test_immediate_rollback_on_port_conflict_and_no_config_cert_refresh(
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+            proc.wait(timeout=5)
         blocker.close()
 
     # No -c startup with HTTPS cert: reload returns config_path="" and refreshes rotated cert on disk
@@ -549,6 +550,7 @@ def test_immediate_rollback_on_port_conflict_and_no_config_cert_refresh(
             tls_proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             tls_proc.kill()
+            tls_proc.wait(timeout=5)
 
 
 def test_reverse_ws_reverse_http_and_mqtt_reload(

@@ -265,6 +265,7 @@ def test_inplace_rename_symlink_switch_flag_value_and_sigterm_priority(
             proc_a.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc_a.kill()
+            proc_a.wait(timeout=5)
 
     # --- Part B: Symlink-switch upgrade + SIGTERM priority during slow probe ---
     dir_b = tmp_path / "symlink_test"
@@ -321,16 +322,21 @@ def test_inplace_rename_symlink_switch_flag_value_and_sigterm_priority(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        time.sleep(0.4)
-        assert run_opsctl(binaries.opsctl, [*args_b, "ping"]).returncode == 0
-        res_dup = run_opsctl(binaries.opsctl, [*args_b, "restart", "--json"])
-        assert res_dup.returncode != 0
-        assert json.loads(res_dup.stderr.decode("utf-8"))["error"]["code"] == ErrorCode.BUSY
+        try:
+            time.sleep(0.4)
+            assert run_opsctl(binaries.opsctl, [*args_b, "ping"]).returncode == 0
+            res_dup = run_opsctl(binaries.opsctl, [*args_b, "restart", "--json"])
+            assert res_dup.returncode != 0
+            assert json.loads(res_dup.stderr.decode("utf-8"))["error"]["code"] == ErrorCode.BUSY
 
-        _, slow_stderr = cli_slow.communicate(timeout=10.0)
-        assert cli_slow.returncode != 0
-        assert json.loads(slow_stderr.decode("utf-8"))["error"]["code"] == ErrorCode.BAD_REQUEST
-        assert run_opsctl(binaries.opsctl, [*args_b, "ping"]).returncode == 0
+            _, slow_stderr = cli_slow.communicate(timeout=10.0)
+            assert cli_slow.returncode != 0
+            assert json.loads(slow_stderr.decode("utf-8"))["error"]["code"] == ErrorCode.BAD_REQUEST
+            assert run_opsctl(binaries.opsctl, [*args_b, "ping"]).returncode == 0
+        finally:
+            if cli_slow.poll() is None:
+                cli_slow.kill()
+                cli_slow.wait(timeout=5)
 
         # 2) Atomically switch symlink to v2 wrapper and restart
         tmp_link = dir_b / "opslet.next"
@@ -360,20 +366,27 @@ def test_inplace_rename_symlink_switch_flag_value_and_sigterm_priority(
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        time.sleep(0.4)
-        t_stop = time.monotonic()
-        proc_b.send_signal(signal.SIGTERM)
-        rc_b = proc_b.wait(timeout=4.0)
-        elapsed_stop = time.monotonic() - t_stop
-        assert rc_b == 0
-        assert elapsed_stop < 3.5
         try:
-            cli_proc.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            cli_proc.kill()
+            time.sleep(0.4)
+            t_stop = time.monotonic()
+            proc_b.send_signal(signal.SIGTERM)
+            rc_b = proc_b.wait(timeout=4.0)
+            elapsed_stop = time.monotonic() - t_stop
+            assert rc_b == 0
+            assert elapsed_stop < 3.5
+            try:
+                cli_proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                cli_proc.kill()
+                cli_proc.wait(timeout=5)
+        finally:
+            if cli_proc.poll() is None:
+                cli_proc.kill()
+                cli_proc.wait(timeout=5)
     finally:
         if proc_b.poll() is None:
             proc_b.kill()
+            proc_b.wait(timeout=5)
 
 
 def test_reverse_ws_reverse_http_and_mqtt_restart(
