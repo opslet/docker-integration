@@ -103,6 +103,29 @@ async def test_opsctl_full_commands_over_http_and_ws(
     trunc_data = json.loads(trunc_res.stdout.decode("utf-8"))
     assert trunc_data["truncated"] is True
 
+    # 3a. -j exec sanitizes invalid/truncated UTF-8 and NUL identically in stream and --no-stream modes
+    dirty_cmd = "printf 'ok-\\344\\270\\377\\000-\\344\\270\\255'; printf 'err-\\344\\270\\000' >&2"
+    expected_out = "ok-\ufffd\ufffd\ufffd\ufffd-\u4e2d"
+    expected_err = "err-\ufffd\ufffd\ufffd"
+
+    stream_dirty_res = run_opsctl(binaries.opsctl, [*common, "-j", "exec", "--", dirty_cmd])
+    assert stream_dirty_res.returncode == 0, stream_dirty_res.stderr.decode(errors="replace")
+    stream_dirty = json.loads(stream_dirty_res.stdout.decode("utf-8"))
+
+    sync_dirty_res = run_opsctl(binaries.opsctl, [*common, "-j", "exec", "--no-stream", "--", dirty_cmd])
+    assert sync_dirty_res.returncode == 0, sync_dirty_res.stderr.decode(errors="replace")
+    sync_dirty = json.loads(sync_dirty_res.stdout.decode("utf-8"))
+
+    assert sync_dirty["stdout"] == expected_out
+    assert sync_dirty["stderr"] == expected_err
+    if proto == "ws":
+        assert stream_dirty["stdout"] == sync_dirty["stdout"]
+        assert stream_dirty["stderr"] == sync_dirty["stderr"]
+    else:
+        combined = stream_dirty["stdout"] + stream_dirty["stderr"]
+        assert expected_out in combined
+        assert expected_err in combined
+
     stdin_res = run_opsctl(
         binaries.opsctl,
         [*common, "exec", "-f", "-"],
