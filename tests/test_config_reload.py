@@ -146,16 +146,47 @@ def test_check_config_offline_validation(binaries: BinarySet, tmp_path: Path) ->
     assert res.returncode == 2
     assert "chain" in res.stderr.lower() or "cert" in res.stderr.lower()
 
-    # BUILTIN TLS binary rejects RSA key under --check-config
+    # BUILTIN TLS binary accepts RSA PKCS#8 key, rejects corrupt cert chains and unsupported curves
     builtin_bin = binaries.full.parents[2] / "native-full-builtin" / "agent" / "opslet"
     if builtin_bin.is_file():
         res = subprocess.run(
             [str(builtin_bin), "--check-config", "-c", str(good_cfg)],
             capture_output=True, text=True, timeout=10,
         )
+        assert res.returncode == 0, res.stderr
+
+        res = subprocess.run(
+            [str(builtin_bin), "--check-config", "-c", str(corrupt_chain_cfg)],
+            capture_output=True, text=True, timeout=10,
+        )
+        assert res.returncode == 2
+
+        p384_cert = tmp_path / "p384.crt"
+        p384_key = tmp_path / "p384.key"
+        subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "ec",
+                "-pkeyopt", "ec_paramgen_curve:secp384r1", "-nodes",
+                "-keyout", str(p384_key), "-out", str(p384_cert),
+                "-days", "1", "-subj", "/CN=p384.local",
+            ],
+            check=True, capture_output=True,
+        )
+        p384_cfg = tmp_path / "p384.conf"
+        p384_cfg.write_text(
+            f"token = {TEST_TOKEN}\n"
+            f"listen = https://127.0.0.1:18443\n"
+            f"tls_server_cert = {p384_cert}\n"
+            f"tls_server_key = {p384_key}\n",
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [str(builtin_bin), "--check-config", "-c", str(p384_cfg)],
+            capture_output=True, text=True, timeout=10,
+        )
         assert res.returncode == 2
         err_lower = res.stderr.lower()
-        assert any(k in err_lower for k in ("secp256r1", "p-256", "pkcs#8", "rsa"))
+        assert any(k in err_lower for k in ("secp256r1", "curve", "unsupported"))
 
 
 def test_direct_http_ws_reload_confirm_rollback_replay_and_guards(
