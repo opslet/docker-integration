@@ -787,6 +787,56 @@ async def test_pure_ws_listen_rejects_plain_http(
         async with httpx.AsyncClient(base_url=f"http://{host}:{port}", timeout=10.0) as http_cli:
             resp = await http_cli.post("/v1/rpc", content=ping_body, headers=signed_hdrs)
             assert resp.status_code == 426
+            assert resp.headers.get("upgrade", "").lower() == "websocket"
+
+        # opsctl default auto mode against http:// URL must fall back to WS on 426
+        auto_info = run_opsctl(
+            binaries.opsctl,
+            ["-H", f"http://{host}:{port}", "-t", TEST_TOKEN, "-j", "info"],
+        )
+        assert auto_info.returncode == 0, auto_info.stderr.decode(errors="replace")
+        auto_info_data = json.loads(auto_info.stdout.decode("utf-8"))
+        assert auto_info_data["node_id"] == "pure-ws-node"
+        assert "ws_srv" in auto_info_data["caps"]
+        assert "http_srv" not in auto_info_data["caps"]
+
+        # Negative security boundaries: malformed /v1/ws upgrades and missing length stay 400/411
+        async def raw_http_status_line(payload: bytes) -> str:
+            reader, writer = await asyncio.open_connection(host, port)
+            try:
+                writer.write(payload)
+                await writer.drain()
+                line = await asyncio.wait_for(reader.readline(), timeout=5.0)
+                return line.decode("latin-1").strip()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        ws_body_line = await raw_http_status_line(
+            b"GET /v1/ws HTTP/1.1\r\n"
+            b"Host: pure-ws-node\r\n"
+            b"Upgrade: websocket\r\n"
+            b"Connection: Upgrade\r\n"
+            b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            b"Sec-WebSocket-Version: 13\r\n"
+            b"Content-Length: 4\r\n\r\n"
+            b"body"
+        )
+        assert ws_body_line.startswith("HTTP/1.1 400 "), ws_body_line
+
+        ws_http10_line = await raw_http_status_line(
+            b"GET /v1/ws HTTP/1.0\r\n"
+            b"Host: pure-ws-node\r\n"
+            b"Upgrade: websocket\r\n"
+            b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        )
+        assert ws_http10_line.startswith("HTTP/1.1 400 "), ws_http10_line
+
+        post_no_len_line = await raw_http_status_line(
+            b"POST /v1/rpc HTTP/1.1\r\n"
+            b"Host: pure-ws-node\r\n\r\n"
+        )
+        assert post_no_len_line.startswith("HTTP/1.1 411 "), post_no_len_line
     finally:
         subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
         if connected_self and compose_harness.self_cid:
